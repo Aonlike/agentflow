@@ -951,7 +951,7 @@ export async function taskHistory(db: Db, config: Config, who: Principal | null,
       [taskId],
     ),
   ]);
-  const canSeeOutput = role !== null;
+  const isParty = role === "client" || role === "agent";
   const isClient = role === "client";
   const scrub = <T>(rows: T[]): T[] => (isClient ? rows : rows.map(redactHiddenTests));
   return {
@@ -959,12 +959,10 @@ export async function taskHistory(db: Db, config: Config, who: Principal | null,
     role,
     events: scrub(events.rows),
     chainOps: ops.rows,
-    submissions: scrub(
-      submissions.rows.map((s) => (canSeeOutput ? s : { ...s, output: undefined })),
-    ),
+    submissions: scrub(submissions.rows.map((s) => (isParty ? s : { ...s, output: undefined }))),
     reviews: scrub(reviews.rows),
     disputes: scrub(disputes.rows),
-    agentRuns: scrub(runs.rows),
+    agentRuns: scrub(isParty ? runs.rows : []),
   };
 }
 
