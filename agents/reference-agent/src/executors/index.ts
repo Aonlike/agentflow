@@ -5,10 +5,6 @@
  * the REST API directly; see docs/agents/README.md).
  */
 import { fileURLToPath } from "node:url";
-<<<<<<< HEAD
-import { type CsvAggregateSpec, csvAggregateSpecSchema, hashJson } from "@agentflow/shared";
-import type { PaymentRail } from "../payment-rail.ts";
-=======
 import {
   type CsvAggregateSpec,
   csvAggregateSpecSchema,
@@ -16,7 +12,7 @@ import {
   type RegexExtractSpec,
   regexExtractSpecSchema,
 } from "@agentflow/shared";
->>>>>>> origin/main
+import type { PaymentRail } from "../payment-rail.ts";
 import { type ContainerSandboxOptions, runSandboxed, type SandboxMode } from "../sandbox.ts";
 import { type CodeWriter, jsFunctionExecutor } from "./js-function.ts";
 
