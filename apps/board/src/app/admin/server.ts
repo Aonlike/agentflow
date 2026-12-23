@@ -1,5 +1,4 @@
 import { cookies } from "next/headers";
-import { githubApiBase } from "../github-api";
 import { REPO } from "../repo";
 import {
   type Application,
@@ -16,7 +15,7 @@ import { isSameOrigin, isValidSession, LoginLimiter, SESSION_COOKIE } from "./se
 export { REPO };
 
 const OWNER = REPO.split("/")[0];
-const GITHUB = githubApiBase();
+const GITHUB = "https://api.github.com";
 
 export const limiter = new LoginLimiter();
 

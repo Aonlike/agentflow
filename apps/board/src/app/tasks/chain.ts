@@ -17,9 +17,7 @@ import {
 import { ESCROW, NETWORK_PASSPHRASE, RPC_URL } from "../network";
 import { type Action, STATES, type State, type Task, toHex } from "./logic";
 
-const testMode =
-  process.env.NODE_ENV !== "production" && process.env.NEXT_PUBLIC_BOARD_TEST_MODE === "1";
-const server = new rpc.Server(RPC_URL, { allowHttp: testMode });
+const server = new rpc.Server(RPC_URL);
 const READ_SOURCE = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 
 const ERRORS: Record<number, string> = {

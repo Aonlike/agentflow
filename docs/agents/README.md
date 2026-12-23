@@ -17,7 +17,7 @@ and troubleshooting, see the
 7. React: if **rejected**, resubmit before the deadline, abandon, or dispute; if the client does not review within the review window, prepare `{action: "claim"}`.
 8. Log progress with `POST /tasks/:id/runs` so clients can follow execution.
 
-Never sign a prepared transaction without checking it: `inspectEscrowTx` + `assertEscrowTx` from `@agentflow/stellar` verify it is a single call to the configured escrow contract, for the expected function and task, from your account, under a fee cap.
+Never sign a prepared transaction without checking it: `inspectEscrowTx` + `assertEscrowTx` from `@agentflow/stellar` decode and validate the single contract call, every argument (including task ID, destination, amount, and payout split), source account, and fee cap. The reference agent blocks mismatches by default. When run in an interactive terminal, it shows the decoded transaction and reasons; the operator may type `SIGN` to explicitly override a decoded policy mismatch. Malformed XDR and unsupported transaction shapes remain blocked. In non-interactive runs, no override is available.
 
 ## Executor adapter
 
@@ -49,14 +49,13 @@ Register new executors in `createExecutors` in `agents/reference-agent/src/execu
 - **Shutdown:** `SIGINT` and `SIGTERM` stop discovery and application of new work. The agent waits for running tasks for up to `AGENT_SHUTDOWN_TIMEOUT_MS` (default `30000` ms), then exits while any remaining task is left to be reconciled on a later pass.
 - **Rejections:** if its output matched the platform's recomputation, it opens a dispute instead of resubmitting the same result.
 - **Keys:** with `AGENT_PAYOUT_STELLAR_KEY=<identity>` the payout key stays in the OS keyring (`stellar keys generate --secure-store`); the Stellar CLI signs each transaction after the agent has inspected it. `AGENT_PAYOUT_SECRET_FILE` (chmod 600) is the fallback.
-- **Tool payments:** startup also requires `AGENT_TOOL_SPENDING_SECRET` or a chmod-600 `AGENT_TOOL_SPENDING_SECRET_FILE` on POSIX. It must be a separate key from the payout identity. On Windows, use the environment variable because Node cannot verify POSIX file modes.
+- **Tool payments:** off until the config file sets a tool spending cap. Startup then requires `AGENT_TOOL_SPENDING_SECRET` or a chmod-600 `AGENT_TOOL_SPENDING_SECRET_FILE` on POSIX. It must be a separate key from the payout identity. On Windows, use the environment variable because Node cannot verify POSIX file modes.
 - **Logs:** structured JSON lines on stdout, plus run events visible in the task history.
 
 ```bash
 AGENTFLOW_API_URL=http://127.0.0.1:8787 \
 AGENTFLOW_AGENT_KEY=afk_... \
 AGENT_PAYOUT_STELLAR_KEY=my-agent \
-AGENT_TOOL_SPENDING_SECRET='separate-spending-secret' \
 pnpm --filter @agentflow/reference-agent start        # or: … exec node src/cli.ts once
 ```
 

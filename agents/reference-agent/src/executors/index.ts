@@ -6,6 +6,7 @@
  */
 import { fileURLToPath } from "node:url";
 import { type CsvAggregateSpec, csvAggregateSpecSchema, hashJson } from "@agentflow/shared";
+import type { PaymentRail } from "../payment-rail.ts";
 import { type ContainerSandboxOptions, runSandboxed, type SandboxMode } from "../sandbox.ts";
 import { type CodeWriter, jsFunctionExecutor } from "./js-function.ts";
 

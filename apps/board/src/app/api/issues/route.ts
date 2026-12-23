@@ -3,10 +3,9 @@
 // allowance. Set GITHUB_TOKEN (read-only, public repos) to raise the server's
 // limit; without it the cache alone keeps usage to a few calls an hour.
 
-import { githubApiBase } from "../../github-api";
 import { REPO } from "../../repo";
 
-const GITHUB = githubApiBase();
+const GITHUB = "https://api.github.com";
 const MAX_OPEN_PAGES = 10;
 const CACHE_SECONDS = 300;
 

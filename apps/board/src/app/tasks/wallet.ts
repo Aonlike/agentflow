@@ -3,26 +3,7 @@ import { NETWORK_PASSPHRASE } from "../network";
 
 export class WalletError extends Error {}
 
-type TestWallet = {
-  connect(): Promise<string>;
-  sign(xdr: string, address: string): Promise<string>;
-};
-
-declare global {
-  interface Window {
-    __agentflowTestWallet?: TestWallet;
-  }
-}
-
 const freighter = () => import("@stellar/freighter-api");
-
-function testWallet(): TestWallet | null {
-  if (process.env.NODE_ENV === "production" || process.env.NEXT_PUBLIC_BOARD_TEST_MODE !== "1")
-    return null;
-  if (!window.__agentflowTestWallet)
-    throw new WalletError("The board test wallet was not injected.");
-  return window.__agentflowTestWallet;
-}
 
 async function assertTestnet() {
   const { getNetwork } = await freighter();
@@ -33,8 +14,6 @@ async function assertTestnet() {
 }
 
 export async function connect(): Promise<string> {
-  const injected = testWallet();
-  if (injected) return injected.connect();
   const { isConnected, requestAccess } = await freighter();
   const installed = await isConnected();
   if (installed.error || !installed.isConnected)
@@ -48,8 +27,6 @@ export async function connect(): Promise<string> {
 }
 
 export async function sign(xdr: string, address: string): Promise<string> {
-  const injected = testWallet();
-  if (injected) return injected.sign(xdr, address);
   await assertTestnet();
   const { signTransaction } = await freighter();
   const result = await signTransaction(xdr, { networkPassphrase: NETWORK_PASSPHRASE, address });

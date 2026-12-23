@@ -1028,7 +1028,7 @@ export async function taskHistory(db: Db, config: Config, who: Principal | null,
       [taskId],
     ),
   ]);
-  const isParty = role === "client" || role === "agent";
+  const canSeeOutput = role !== null;
   const isClient = role === "client";
   const scrub = <T>(rows: T[]): T[] => (isClient ? rows : rows.map(redactHiddenTests));
   const latestRevision = submissions.rows.at(-1)?.revision as number | undefined;
@@ -1045,7 +1045,7 @@ export async function taskHistory(db: Db, config: Config, who: Principal | null,
     submissions: scrub(visibleSubmissions),
     reviews: scrub(reviews.rows),
     disputes: scrub(disputes.rows),
-    agentRuns: scrub(isParty ? runs.rows : []),
+    agentRuns: scrub(runs.rows),
   };
 }
 
