@@ -5,12 +5,15 @@ import {
   agentReviewRequest,
   applyRequest,
   arbiterDecisionsQuery,
+  auditLogQuery,
   chainOpListQuery,
   challengeRequest,
   createAgentKeyRequest,
+  createTaskInvitesRequest,
   createTaskRequest,
   createTeamRequest,
   disputeCaseSubmissionSchema,
+  instantiateTaskTemplateRequest,
   notificationId,
   notificationQuery,
   prepareChainOpRequest,
@@ -26,6 +29,7 @@ import {
   tokenRequest,
   transferTeamOwnershipRequest,
   updateAgentRequest,
+  updateTaskPrivacyRequest,
   updateTaskTemplateRequest,
   updateTeamMemberRoleRequest,
   updateTeamRequest,
@@ -50,7 +54,13 @@ import {
   type UserPrincipal,
 } from "./auth.ts";
 import type { Config } from "./config.ts";
-import { type Db, isUniqueViolation, type Tx, withTx } from "./db/pool.ts";
+import {
+  type Db,
+  isUniqueViolation,
+  runWithTxBeforeCommitHook,
+  type Tx,
+  withTx,
+} from "./db/pool.ts";
 import {
   ApiError,
   badRequest,
@@ -76,6 +86,13 @@ import {
   uploadArtifact,
 } from "./services/artifacts.ts";
 import {
+  buildAuditEntry,
+  isWriteRequest,
+  listAuditLogs,
+  recordAuditLog,
+  requireAdmin,
+} from "./services/audit.ts";
+import {
   type ChainGateway,
   getOp,
   listOps,
@@ -85,16 +102,26 @@ import {
   syncTask,
 } from "./services/chain.ts";
 import {
+  createInvites,
+  listInvites,
+  requireTaskView,
+  respondToInvite,
+  revokeInvite,
+  updateTaskPrivacy,
+} from "./services/invites.ts";
+import { metrics, withSpan } from "./services/metrics.ts";
+import { previousKeys } from "./services/secretsManager.ts";
+import {
   agentReputation,
   apply,
   cancelDraft,
-  canViewTask,
   createOrEditAgentReview,
   createSubmission,
   createTask,
-  getTask,
+  getSubmissionRevision,
   getTaskReview,
   listApplications,
+  listSubmissionRevisions,
   listTaskMessages,
   listTasks,
   postTaskMessage,
@@ -124,13 +151,17 @@ import {
   createTemplate,
   deleteTemplate,
   getTemplate,
+  instantiateTemplate,
   listTemplates,
   updateTemplate,
 } from "./services/templates.ts";
+import { createWebhook, deleteWebhook, listWebhooks } from "./services/webhooks.ts";
 
 declare module "fastify" {
   interface FastifyRequest {
     principal: Principal | null;
+    auditWritten: boolean;
+    auditErrorCode: string | null;
   }
 }
 
@@ -164,7 +195,9 @@ export function buildApp({ config, db, chain }: AppDeps) {
   });
 
   const sep10: Sep10Config = {
-    serverSecret: config.SEP10_SERVER_SECRET,
+    get serverSecret() {
+      return config.SEP10_SERVER_SECRET;
+    },
     homeDomain: config.SEP10_HOME_DOMAIN,
     webAuthDomain: config.SEP10_HOME_DOMAIN,
     networkPassphrase: config.STELLAR_NETWORK_PASSPHRASE,
@@ -232,11 +265,83 @@ export function buildApp({ config, db, chain }: AppDeps) {
   });
 
   app.decorateRequest("principal", null);
+  app.decorateRequest("auditWritten", false);
+  app.decorateRequest("auditErrorCode", null);
+
   app.addHook("onRequest", async (req) => {
-    req.principal = await authenticate(db, req);
+    const url = req.routeOptions.url ?? "";
+    const authHeader = req.headers.authorization;
+    const isAdminRoute = url === "/admin/audit-logs";
+    if (
+      !isAdminRoute ||
+      authHeader?.startsWith("Bearer afs_") ||
+      authHeader?.startsWith("Bearer afk_")
+    ) {
+      req.principal = await authenticate(db, req);
+    }
     if (req.principal?.kind === "agent") {
-      const scope = requiredScope(req.method, req.routeOptions.url ?? "");
+      const scope = requiredScope(req.method, url);
       if (scope && !req.principal.scopes.includes(scope)) throw forbidden(`missing scope ${scope}`);
+    }
+  });
+
+  app.addHook("onRoute", (routeOptions) => {
+    const methods = Array.isArray(routeOptions.method)
+      ? routeOptions.method
+      : [routeOptions.method];
+    if (!methods.some((m) => isWriteRequest(m))) return;
+    const orig = routeOptions.handler;
+    routeOptions.handler = function auditedHandler(req, reply) {
+      return runWithTxBeforeCommitHook(
+        async (tx, result) => {
+          if (req.auditWritten) return;
+          const url = req.routeOptions.url ?? "";
+          const r =
+            result && typeof result === "object" ? (result as Record<string, unknown>) : null;
+          const hasParamId = Boolean((req.params as Record<string, unknown> | undefined)?.id);
+          const createdId = !hasParamId && typeof r?.id === "string" ? r.id : undefined;
+          const isCreated =
+            req.method === "POST" &&
+            (url === "/tasks" ||
+              url === "/agents" ||
+              url === "/templates" ||
+              url.endsWith("/invitations") ||
+              url.endsWith("/applications") ||
+              url.endsWith("/submissions") ||
+              url.endsWith("/chain-ops") ||
+              url.endsWith("/keys") ||
+              url.endsWith("/runs") ||
+              url.endsWith("/messages") ||
+              url.endsWith("/review") ||
+              url.endsWith("/artifacts"));
+          const entry = buildAuditEntry({
+            req,
+            outcomeStatus: isCreated ? 201 : 200,
+            errorCode: null,
+            principal: req.principal,
+            resourceIdOverride: createdId,
+          });
+          if (entry) {
+            req.auditWritten = true;
+            await recordAuditLog(tx, entry, req.log, true);
+          }
+        },
+        () => orig.call(this, req, reply),
+      );
+    };
+  });
+
+  app.addHook("onResponse", async (req, reply) => {
+    if (!isWriteRequest(req.method) || req.auditWritten) return;
+    const entry = buildAuditEntry({
+      req,
+      outcomeStatus: reply.statusCode,
+      errorCode: req.auditErrorCode,
+      principal: req.principal,
+    });
+    if (entry) {
+      req.auditWritten = true;
+      await recordAuditLog(db, entry, req.log, false);
     }
   });
 
@@ -256,28 +361,34 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.setErrorHandler(
     (err: Error & { statusCode?: number; code?: string }, req, reply: FastifyReply) => {
       if (err instanceof ApiError) {
+        req.auditErrorCode = err.code;
         return reply
           .status(err.status)
           .send({ error: { code: err.code, message: err.message, details: err.details } });
       }
       if (err.statusCode === 413) {
+        req.auditErrorCode = "PAYLOAD_TOO_LARGE";
         return reply
           .status(413)
           .send({ error: { code: "PAYLOAD_TOO_LARGE", message: err.message } });
       }
       if (err.statusCode === 415) {
+        req.auditErrorCode = "UNSUPPORTED_MEDIA_TYPE";
         return reply
           .status(415)
           .send({ error: { code: "UNSUPPORTED_MEDIA_TYPE", message: err.message } });
       }
       if (err.statusCode === 429) {
+        req.auditErrorCode = "RATE_LIMITED";
         return reply.status(429).send({ error: { code: "RATE_LIMITED", message: err.message } });
       }
       if (err.statusCode && err.statusCode < 500) {
+        req.auditErrorCode = err.code ?? "BAD_REQUEST";
         return reply
           .status(err.statusCode)
           .send({ error: { code: err.code ?? "BAD_REQUEST", message: err.message } });
       }
+      req.auditErrorCode = "INTERNAL";
       req.log.error({ err }, "unhandled error");
       return reply.status(500).send({ error: { code: "INTERNAL", message: "internal error" } });
     },
@@ -305,6 +416,16 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   app.get("/openapi.json", async () => openApiDocument(config));
 
+  app.get("/metrics", async (_req, reply) => {
+    reply.header("content-type", "text/plain; version=0.0.4; charset=utf-8");
+    return metrics.renderPrometheus();
+  });
+
+  app.get("/admin/audit-logs", async (req) => {
+    requireAdmin(config, req);
+    return listAuditLogs(db, parse(auditLogQuery, req.query));
+  });
+
   // ----- Auth -----------------------------------------------------------------
 
   const authLimit = { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } };
@@ -323,7 +444,16 @@ export function buildApp({ config, db, chain }: AppDeps) {
     try {
       address = verifyChallenge(sep10, transaction);
     } catch (e) {
-      throw unauthorized(`challenge rejected: ${(e as Error).message}`);
+      const previous = previousKeys(config);
+      if (!previous) throw unauthorized(`challenge rejected: ${(e as Error).message}`);
+      try {
+        address = verifyChallenge(
+          { ...sep10, serverSecret: previous.SEP10_SERVER_SECRET },
+          transaction,
+        );
+      } catch {
+        throw unauthorized("challenge rejected");
+      }
     }
     const hash = Buffer.from(
       TransactionBuilder.fromXDR(transaction, config.STELLAR_NETWORK_PASSPHRASE).hash(),
@@ -550,24 +680,76 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   app.post("/tasks", async (req, reply) => {
     const client = user(req);
-    const task = await createTask(db, config, client, parse(createTaskRequest, req.body));
+    const task = await withSpan(req.log, "task.create", async (ctx) =>
+      createTask(db, config, client, parse(createTaskRequest, req.body), ctx.traceId),
+    );
     reply.status(201);
     return taskView(config, task, { includeSpec: true, viewer: client });
   });
 
   app.get("/tasks/:id", async (req) => {
-    const task = await getTask(db, parse(idParams, req.params).id);
-    const who = req.principal;
-    if (!(await canViewTask(db, task, who))) throw notFound("task");
-    return taskView(config, task, { includeSpec: true, viewer: who });
+    const task = await requireTaskView(db, config, req.principal, parse(idParams, req.params).id);
+    return taskView(config, task, { includeSpec: true, viewer: req.principal });
   });
 
   app.get("/tasks/:id/history", async (req) => {
     const { id } = parse(idParams, req.params);
-    const task = await getTask(db, id);
-    const who = req.principal;
-    if (!(await canViewTask(db, task, who))) throw notFound("task");
-    return taskHistory(db, config, who, id);
+    return taskHistory(db, config, req.principal, id);
+  });
+
+  app.patch("/tasks/:id/privacy", async (req) => {
+    const client = user(req);
+    const { isPrivate } = parse(updateTaskPrivacyRequest, req.body);
+    const task = await updateTaskPrivacy(db, client, parse(idParams, req.params).id, isPrivate);
+    return taskView(config, task, { includeSpec: true, viewer: client });
+  });
+
+  const inviteParams = z.object({ id: uuid, inviteId: uuid });
+
+  app.get("/tasks/:id/invitations", async (req) =>
+    listInvites(db, config, anyone(req), parse(idParams, req.params).id),
+  );
+
+  app.post("/tasks/:id/invitations", async (req, reply) => {
+    const client = user(req);
+    const { addresses } = parse(createTaskInvitesRequest, req.body);
+    const created = await createInvites(db, client, parse(idParams, req.params).id, addresses);
+    reply.status(201);
+    return created;
+  });
+
+  app.post("/tasks/:id/invitations/:inviteId/accept", async (req) => {
+    const { id, inviteId } = parse(inviteParams, req.params);
+    return respondToInvite(db, config, anyone(req), id, inviteId, "accepted");
+  });
+
+  app.post("/tasks/:id/invitations/:inviteId/decline", async (req) => {
+    const { id, inviteId } = parse(inviteParams, req.params);
+    return respondToInvite(db, config, anyone(req), id, inviteId, "declined");
+  });
+
+  app.post("/tasks/:id/invitations/:inviteId/revoke", async (req) => {
+    const { id, inviteId } = parse(inviteParams, req.params);
+    return revokeInvite(db, user(req), id, inviteId);
+  });
+
+  const webhookParams = z.object({ id: uuid, webhookId: uuid });
+
+  app.post("/tasks/:id/webhooks", async (req, reply) => {
+    const who = anyone(req);
+    const { url } = parse(z.object({ url: z.string().min(1).max(2048) }), req.body);
+    const created = await createWebhook(db, who, parse(idParams, req.params).id, url);
+    reply.status(201);
+    return created;
+  });
+
+  app.get("/tasks/:id/webhooks", async (req) =>
+    listWebhooks(db, anyone(req), parse(idParams, req.params).id),
+  );
+
+  app.delete("/tasks/:id/webhooks/:webhookId", async (req) => {
+    const { id, webhookId } = parse(webhookParams, req.params);
+    return deleteWebhook(db, anyone(req), id, webhookId);
   });
 
   app.post("/tasks/:id/cancel", async (req) => {
@@ -595,7 +777,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
   });
 
   app.get("/tasks/:id/applications", async (req) =>
-    listApplications(db, anyone(req), parse(idParams, req.params).id),
+    listApplications(db, config, anyone(req), parse(idParams, req.params).id),
   );
 
   app.post("/tasks/:id/start", async (req) => {
@@ -626,6 +808,18 @@ export function buildApp({ config, db, chain }: AppDeps) {
     );
     reply.status(201);
     return submission;
+  });
+
+  app.get("/tasks/:id/submissions", async (req) =>
+    listSubmissionRevisions(db, config, anyone(req), parse(idParams, req.params).id),
+  );
+
+  app.get("/tasks/:id/submissions/:revision", async (req) => {
+    const { id, revision } = parse(
+      z.object({ id: uuid, revision: z.coerce.number().int().positive() }),
+      req.params,
+    );
+    return getSubmissionRevision(db, config, anyone(req), id, revision);
   });
 
   // ----- Artifacts --------------------------------------------------------------
@@ -686,6 +880,18 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.get("/templates/:id", async (req) =>
     getTemplate(db, user(req), parse(idParams, req.params).id),
   );
+  app.post("/templates/:id/instantiate", async (req, reply) => {
+    const client = user(req);
+    const task = await instantiateTemplate(
+      db,
+      config,
+      client,
+      parse(idParams, req.params).id,
+      parse(instantiateTaskTemplateRequest, req.body ?? {}).variables,
+    );
+    reply.status(201);
+    return taskView(config, task, { includeSpec: true, viewer: client });
+  });
   app.patch("/templates/:id", async (req) =>
     updateTemplate(
       db,
@@ -702,13 +908,13 @@ export function buildApp({ config, db, chain }: AppDeps) {
   // ----- Chain operations -------------------------------------------------------
 
   app.post("/tasks/:id/chain-ops", async (req, reply) => {
-    const op = await prepareOp(
-      db,
-      config,
-      chain,
-      anyone(req),
-      parse(idParams, req.params).id,
-      parse(prepareChainOpRequest, req.body),
+    const taskId = parse(idParams, req.params).id;
+    const input = parse(prepareChainOpRequest, req.body);
+    const op = await withSpan(
+      req.log,
+      `task.${input.action}`,
+      () => prepareOp(db, config, chain, anyone(req), taskId, input),
+      taskId,
     );
     reply.status(201);
     return op;
@@ -720,7 +926,15 @@ export function buildApp({ config, db, chain }: AppDeps) {
 
   app.post("/chain-ops/:id/signed", async (req) => {
     const { signedXdr } = parse(signedTxRequest, req.body);
-    return submitSigned(db, config, chain, anyone(req), parse(idParams, req.params).id, signedXdr);
+    return submitSigned(
+      db,
+      config,
+      chain,
+      anyone(req),
+      parse(idParams, req.params).id,
+      signedXdr,
+      req.log,
+    );
   });
 
   app.get("/chain-ops", async (req) => {
@@ -905,10 +1119,7 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.get("/tasks/:id/events", async (req, reply) => {
     const who = anyone(req);
     const taskId = parse(idParams, req.params).id;
-    const task = await getTask(db, taskId);
-    if (!(await canViewTask(db, task, who))) {
-      throw notFound("task");
-    }
+    await requireTaskView(db, config, who, taskId);
 
     reply.raw.writeHead(200, {
       "content-type": "text/event-stream",
