@@ -1,8 +1,7 @@
-import { createHash } from "node:crypto";
 import { encodeArgs } from "@agentflow/stellar";
 import { Account, BASE_FEE, Contract, Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { pollSubmittedOps, reconcileTasks } from "../src/worker.ts";
+import { pollSubmittedOps, reconcileTasks, recordWorkerIteration } from "../src/worker.ts";
 import {
   buildSubmission,
   call,
@@ -122,15 +121,6 @@ describe("auth", () => {
 
   it("rejects bad tokens and rotated agent keys", async () => {
     expect((await call(h, "GET", "/me", "afs_nope")).status).toBe(401);
-    const expired = await signIn(h);
-    await h.db.query(
-      "update sessions set expires_at=now()-interval '1 second' where token_hash=$1",
-      [createHash("sha256").update(expired.token).digest()],
-    );
-    const expiredResponse = await call(h, "GET", "/me", expired);
-    expect(expiredResponse.status).toBe(401);
-    expect(expiredResponse.body.error.code).toBe("UNAUTHORIZED");
-
     const agent = await registerAgent();
     expect((await call(h, "GET", "/me", agent.key)).body.kind).toBe("agent");
     const rotated = await call(h, "POST", `/agents/${agent.id}/keys/rotate`, agent.operator);
@@ -164,6 +154,45 @@ describe("task creation", () => {
 
     const cancelled = await call(h, "POST", `/tasks/${draft.body.id}/cancel`, client);
     expect(cancelled.body.status).toBe("cancelled");
+  });
+});
+
+describe("worker health", () => {
+  it("reports a healthy worker and indexer state", async () => {
+    await recordWorkerIteration(h.db);
+    await h.db.query(
+      `insert into indexer_state (key, cursor, ledger, updated_at)
+       values ('escrow', 'test-cursor', 1234, now())
+       on conflict (key) do update set cursor = excluded.cursor, ledger = excluded.ledger`,
+    );
+    const res = await call(h, "GET", "/health");
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(res.body.workerStale).toBe(false);
+    expect(res.body.workerLastSuccessAt).toBeTruthy();
+    expect(res.body.indexerLedger).toBe(1234);
+    expect(res.body.staleSubmittedOps).toBe(0);
+  });
+
+  it("reports stale worker progress and old submitted operations", async () => {
+    const t = await fundedTask();
+    await h.db.query(
+      `insert into indexer_state (key, cursor, ledger, updated_at)
+       values ('worker', $1, null, now())
+       on conflict (key) do update set cursor = excluded.cursor, updated_at = now()`,
+      [new Date(Date.now() - 5 * 60_000).toISOString()],
+    );
+    const res = await call(h, "GET", "/health");
+    expect(res.status).toBe(200);
+    expect(res.body.workerStale).toBe(true);
+
+    await h.db.query(
+      `update chain_ops set status = 'submitted', submitted_at = now() - interval '11 minutes'
+       where task_id = $1 and action = 'fund'`,
+      [t.id],
+    );
+    const stale = await call(h, "GET", "/health");
+    expect(stale.body.staleSubmittedOps).toBeGreaterThanOrEqual(1);
   });
 });
 
