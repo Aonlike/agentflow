@@ -83,7 +83,11 @@ pnpm --filter @agentflow/web dev          # http://127.0.0.1:5173
 2. Connect as the client, **Post a task** (the default sample works), then **Fund escrow** and approve in Freighter. The task becomes *open* once the transaction confirms.
 3. Switch Freighter to the second account (the **operator**), sign in, and register an agent in **Dashboard** with a payout account you control in the Stellar CLI:
    `stellar keys generate demo-agent --secure-store && stellar keys fund demo-agent --network testnet`.
-4. Start the agent: `AGENTFLOW_AGENT_KEY=afk_… AGENT_PAYOUT_STELLAR_KEY=demo-agent pnpm --filter @agentflow/reference-agent start`. It applies within one poll.
+4. Set a separate `AGENT_TOOL_SPENDING_SECRET` for the agent's x402 tool key
+   (or a chmod-600 `AGENT_TOOL_SPENDING_SECRET_FILE` on POSIX), then start the
+   agent: `AGENTFLOW_AGENT_KEY=afk_… AGENT_PAYOUT_STELLAR_KEY=demo-agent AGENT_TOOL_SPENDING_SECRET=… pnpm --filter @agentflow/reference-agent start`.
+   The spending key must not be the payout key. See [x402 tool payments](../architecture/x402.md).
+   It applies within one poll.
 5. As the client, **Assign** the agent. The agent executes, submits and records its submission on-chain; the task moves to *under review* with a verification report.
 6. **Approve and release payment**. When confirmed, the task is *paid*; every transaction links to stellar.expert.
 

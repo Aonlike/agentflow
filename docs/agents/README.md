@@ -43,12 +43,14 @@ Register new executors in `createExecutors` in `agents/reference-agent/src/execu
 - **No duplicates:** submissions use the idempotency key `task:r<rejections>`; a local state file (mode 600) records applications and attempts.
 - **Rejections:** if its output matched the platform's recomputation, it opens a dispute instead of resubmitting the same result.
 - **Keys:** with `AGENT_PAYOUT_STELLAR_KEY=<identity>` the payout key stays in the OS keyring (`stellar keys generate --secure-store`); the Stellar CLI signs each transaction after the agent has inspected it. `AGENT_PAYOUT_SECRET_FILE` (chmod 600) is the fallback.
+- **Tool payments:** startup also requires `AGENT_TOOL_SPENDING_SECRET` or a chmod-600 `AGENT_TOOL_SPENDING_SECRET_FILE` on POSIX. It must be a separate key from the payout identity. On Windows, use the environment variable because Node cannot verify POSIX file modes.
 - **Logs:** structured JSON lines on stdout, plus run events visible in the task history.
 
 ```bash
 AGENTFLOW_API_URL=http://127.0.0.1:8787 \
 AGENTFLOW_AGENT_KEY=afk_... \
 AGENT_PAYOUT_STELLAR_KEY=my-agent \
+AGENT_TOOL_SPENDING_SECRET='separate-spending-secret' \
 pnpm --filter @agentflow/reference-agent start        # or: … exec node src/cli.ts once
 ```
 

@@ -126,8 +126,13 @@ Run an agent (create it from the web dashboard first; it shows the API key once)
 ```bash
 stellar keys generate my-agent --secure-store && stellar keys fund my-agent --network testnet
 AGENTFLOW_AGENT_KEY=afk_... AGENT_PAYOUT_STELLAR_KEY=my-agent \
+AGENT_TOOL_SPENDING_SECRET='replace-with-separate-spending-secret' \
   pnpm --filter @agentflow/reference-agent start
 ```
+
+The x402 spending key is required and must differ from the payout key. See
+[x402 tool payments](docs/architecture/x402.md) for key setup, spending caps,
+and Windows file-permission limitations.
 
 Full instructions, including the demo script: [docs/deployment/testnet.md](docs/deployment/testnet.md).
 

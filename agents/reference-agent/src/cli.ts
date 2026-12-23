@@ -12,6 +12,9 @@
  *                              (preferred: with --secure-store the key stays in the OS keyring)
  *   AGENT_PAYOUT_SECRET_FILE   or a file holding the secret (chmod 600)
  *   AGENT_PAYOUT_SECRET        or the secret itself (local testnet only)
+ *   AGENT_TOOL_SPENDING_SECRET_FILE or AGENT_TOOL_SPENDING_SECRET
+ *                              separate x402 key (chmod 600 file on POSIX; env on Windows)
+ *   AGENT_TOOL_PAYMENT_NETWORK Stellar x402 network (default stellar:testnet)
  *   AGENT_MIN_REWARD           minimum reward to apply for (default 1)
  *   AGENT_CONFIG_FILE          JSON file with operator task rules: minimum
  *                              reward per token, accepted task types, minimum
@@ -29,8 +32,10 @@
  */
 import { cliSigner, keypairSigner, resolveSecret, type Signer } from "@agentflow/stellar";
 import { ReferenceAgent } from "./agent.ts";
+import { ApiClient } from "./api-client.ts";
 import { ClaudeCodeWriter } from "./executors/claude-writer.ts";
 import { createExecutors } from "./executors/index.ts";
+import { requireToolSpendingSecret, X402StellarPaymentRail } from "./payment-rail.ts";
 import { loadTaskRulesFile, type TaskRules } from "./task-rules.ts";
 
 function payoutSigner(): Signer {
@@ -64,12 +69,51 @@ if (process.env.AGENT_CONFIG_FILE) {
   }
 }
 
+let spendingSecret: string;
+try {
+  spendingSecret = await requireToolSpendingSecret();
+} catch (e) {
+  console.error(e instanceof Error ? e.message : String(e));
+  process.exit(2);
+}
+
+const apiUrl = process.env.AGENTFLOW_API_URL ?? "http://127.0.0.1:8787";
+const apiClient = new ApiClient({ baseUrl: apiUrl, token: key });
+const paymentRail = new X402StellarPaymentRail({
+  spendingSecret,
+  network: process.env.AGENT_TOOL_PAYMENT_NETWORK ?? "stellar:testnet",
+  stateDir: process.env.AGENT_STATE_DIR ?? ".agent-state",
+  defaultCap: taskRules?.defaultToolSpendingCap,
+  capsPerTask: taskRules?.toolSpendingCapPerTask,
+  onSettlement: async (event) => {
+    await apiClient.post(`/tasks/${event.taskId}/runs`, {
+      status: "succeeded",
+      message: "x402 tool payment settled",
+      detail: {
+        event: "tool_payment",
+        amount: event.amount,
+        asset: event.asset,
+        payee: event.payee,
+        quote: event.quote,
+        settlementReference: event.settlementReference,
+      },
+    });
+  },
+});
+const agentSigner = payoutSigner();
+if (paymentRail.payerAddress === agentSigner.publicKey) {
+  console.error("tool spending key must be different from the payout key");
+  process.exit(2);
+}
+await paymentRail.init();
+
 const agent = new ReferenceAgent({
-  apiUrl: process.env.AGENTFLOW_API_URL ?? "http://127.0.0.1:8787",
+  apiUrl,
   apiKey: key,
-  signer: payoutSigner(),
+  signer: agentSigner,
   minReward: process.env.AGENT_MIN_REWARD ?? "1",
   taskRules,
+  paymentRail,
   stateDir: process.env.AGENT_STATE_DIR ?? ".agent-state",
   maxExecutionAttempts: 3,
   maxFeeStroops: BigInt(process.env.AGENT_MAX_FEE_STROOPS ?? "50000000"),
